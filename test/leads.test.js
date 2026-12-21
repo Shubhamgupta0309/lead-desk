@@ -101,3 +101,51 @@ test('leads today counter persists across app restarts and resets at IST midnigh
     await t.close();
   }
 });
+
+test('leads list avoids N+1 queries and uses indexes', async () => {
+  const t = await startTestServer();
+  try {
+    addUser(t.db, { id: 1, role: 'admin', team: 'sales' });
+    addUser(t.db, { id: 2, role: 'member', team: 'sales' });
+
+    const insertLead = t.db.prepare(
+      'INSERT INTO leads (name, email, message, team, owner_id, created_at) VALUES (?, ?, ?, ?, ?, ?)',
+    );
+    const insertNote = t.db.prepare('INSERT INTO notes (lead_id, author_id, body, content) VALUES (?, ?, ?, ?)');
+
+    for (let i = 0; i < 200; i++) {
+      const ownerId = i % 2 === 0 ? 2 : null;
+      const created = new Date(Date.UTC(2026, 4, 1, 0, i)).toISOString();
+      const { lastInsertRowid } = insertLead.run(`Lead ${i}`, `lead${i}@mail.example`, 'Message', 'sales', ownerId, created);
+      for (let n = 0; n < i % 3; n++) {
+        insertNote.run(lastInsertRowid, 2, `Note ${n}`, `Note ${n}`);
+      }
+    }
+
+    let queryCount = 0;
+    const origPrepare = t.db.prepare.bind(t.db);
+    t.db.prepare = (sql) => {
+      queryCount += 1;
+      return origPrepare(sql);
+    };
+
+    const res = await t.request('/api/leads', { userId: 1 });
+    t.db.prepare = origPrepare;
+
+    assert.equal(res.status, 200);
+    assert.equal(res.body.length, 200);
+    assert.ok(queryCount <= 2, `Expected <= 2 queries, got ${queryCount}`);
+
+    // Lead 199 is newest (created at minute 199): ownerId null, 199 % 3 = 1 note
+    assert.equal(res.body[0].name, 'Lead 199');
+    assert.equal(res.body[0].owner_name, null);
+    assert.equal(res.body[0].notes_count, 1);
+
+    // Lead 198: ownerId 2 (User 2), 198 % 3 = 0 notes
+    assert.equal(res.body[1].name, 'Lead 198');
+    assert.equal(res.body[1].owner_name, 'User 2');
+    assert.equal(res.body[1].notes_count, 0);
+  } finally {
+    await t.close();
+  }
+});

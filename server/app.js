@@ -59,17 +59,32 @@ export function createApp({ db, mailer = createMailer(db), clock = () => new Dat
 
   app.get('/api/leads', requireUser, (req, res) => {
     const scope = leadScope(req.user);
-    const leads = db
-      .prepare(`SELECT * FROM leads WHERE ${scope.where} ORDER BY created_at DESC`)
-      .all(...scope.params);
+    const limit =
+      req.query.limit !== undefined ? Math.min(Math.max(Number.parseInt(req.query.limit, 10) || 50, 1), 500) : null;
+    const offset = req.query.offset !== undefined ? Math.max(Number.parseInt(req.query.offset, 10) || 0, 0) : 0;
 
-    const rows = leads.map((lead) => {
-      const owner = lead.owner_id ? db.prepare('SELECT name FROM users WHERE id = ?').get(lead.owner_id) : null;
-      const { count } = db.prepare('SELECT COUNT(*) AS count FROM notes WHERE lead_id = ?').get(lead.id);
-      return { ...lead, owner_name: owner?.name ?? null, notes_count: count };
-    });
-
-    res.json(rows);
+    const sql = `
+      SELECT
+        leads.id,
+        leads.name,
+        leads.email,
+        leads.phone,
+        leads.source,
+        leads.team,
+        leads.owner_id,
+        leads.created_at,
+        users.name AS owner_name,
+        COUNT(notes.id) AS notes_count
+      FROM leads
+      LEFT JOIN users ON users.id = leads.owner_id
+      LEFT JOIN notes ON notes.lead_id = leads.id
+      WHERE ${scope.where}
+      GROUP BY leads.id
+      ORDER BY leads.created_at DESC
+      ${limit !== null ? 'LIMIT ? OFFSET ?' : ''}
+    `;
+    const params = limit !== null ? [...scope.params, limit, offset] : scope.params;
+    res.json(db.prepare(sql).all(...params));
   });
 
   app.get('/api/leads/:id', requireUser, (req, res) => {
