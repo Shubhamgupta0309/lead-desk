@@ -540,3 +540,293 @@ Please confirm if you'd like me to proceed to **Phase 3 (Implementation)** one i
 do what is best but make sure to rember what is said in the pdf 
 
 so make sure you have your guidlines and boundaries set
+
+---
+
+## Assistant (2026-12-21T18:23:27Z)
+
+All six issues have been investigated, fixed one at a time with failing-first regression tests, documented, and committed with a clean working tree.
+
+---
+
+### Summary of Fixes & Regression Tests
+
+1. **Issue 1 — Missing leads in daily summary** ([server/lib/digest.js](file:///c:/Users/Shubham%20Gupta/GitHub/lead-desk/server/lib/digest.js))
+   - **Root cause:** `digestWindow` parsed `start` without `+05:30` (`new Date(\`${ymd}T00:00:00\`)`), so under `TZ=UTC` (AWS Lambda default) it started at `05:30 IST`, omitting post-midnight `00:00–05:29:59 IST` leads.
+   - **Fix:** Added `istDayBounds(date)` anchoring both `start` (`+05:30`) and `end` (`+05:30`) explicitly to IST.
+   - **Test:** `"daily summary includes late-night IST leads regardless of server TZ"` in [test/leads.test.js](file:///c:/Users/Shubham%20Gupta/GitHub/lead-desk/test/leads.test.js).
+
+2. **Issue 2 — Leads today counter resets on live deployment** ([server/app.js](file:///c:/Users/Shubham%20Gupta/GitHub/lead-desk/server/app.js), [server/lib/digest.js](file:///c:/Users/Shubham%20Gupta/GitHub/lead-desk/server/lib/digest.js))
+   - **Root cause:** `leadsToday` and `counterDay` were stored in process memory, resetting on Lambda cold starts/instance switches and relying on local `toDateString()` without rollover checks on `GET /api/stats`.
+   - **Fix:** Removed in-memory counter state; `POST /api/leads` stores `clock().toISOString()` and `GET /api/stats` queries SQLite `COUNT(*)` for `istDayBounds(clock())`.
+   - **Test:** `"leads today counter persists across app restarts and resets at IST midnight"` in [test/leads.test.js](file:///c:/Users/Shubham%20Gupta/GitHub/lead-desk/test/leads.test.js).
+
+3. **Issue 3 — Slow leads listing** ([server/app.js](file:///c:/Users/Shubham%20Gupta/GitHub/lead-desk/server/app.js), [server/migrations/004_leads_indexes.sql](file:///c:/Users/Shubham%20Gupta/GitHub/lead-desk/server/migrations/004_leads_indexes.sql))
+   - **Root cause:** `GET /api/leads` executed a 2N+1 query loop (~668 queries for 400 leads at ~10 ms/query), lacked indexes on `leads(created_at)`, `leads(team, owner_id)`, and `notes(lead_id)`, and selected `message` blobs via `SELECT *`.
+   - **Fix:** Replaced the loop with a single `LEFT JOIN users` + `LEFT JOIN notes` + `GROUP BY leads.id` query (with optional `limit`/`offset`), and added indexes in `004_leads_indexes.sql`.
+   - **Test:** `"leads list avoids N+1 queries and uses indexes"` in [test/leads.test.js](file:///c:/Users/Shubham%20Gupta/GitHub/lead-desk/test/leads.test.js) (dropped from `302` queries to `<= 2` for 200 leads).
+
+4. **Issue 4 — Team data visibility** ([server/lib/access.js](file:///c:/Users/Shubham%20Gupta/GitHub/lead-desk/server/lib/access.js), [server/app.js](file:///c:/Users/Shubham%20Gupta/GitHub/lead-desk/server/app.js))
+   - **Root cause:** `leadScope` returned `1 = 1` for `manager`, and `GET /api/leads/:id` and `POST /api/leads/:id/notes` did not apply `leadScope`.
+   - **Fix:** Restricted `manager` to `leads.team = ?` in `leadScope` and enforced `findScopedLead` on both `GET /api/leads/:id` and `POST /api/leads/:id/notes` (returning `404` outside scope).
+   - **Test:** `"managers and members are restricted to authorized leads across list, detail, and notes"` in [test/leads.test.js](file:///c:/Users/Shubham%20Gupta/GitHub/lead-desk/test/leads.test.js).
+
+5. **Issue 5 — Lead notes disappearing after migration** ([server/migrations/005_notes_content_backfill.sql](file:///c:/Users/Shubham%20Gupta/GitHub/lead-desk/server/migrations/005_notes_content_backfill.sql), [server/app.js](file:///c:/Users/Shubham%20Gupta/GitHub/lead-desk/server/app.js), [server/seed.js](file:///c:/Users/Shubham%20Gupta/GitHub/lead-desk/server/seed.js))
+   - **Root cause:** `003_notes_content.sql` (already applied in production) had an inverted `WHERE content IS NOT NULL` backfill clause, leaving existing `content` rows `NULL`; `seed.js` also omitted `content`.
+   - **Fix:** Preserved `003_notes_content.sql`, added `005_notes_content_backfill.sql` (`WHERE content IS NULL AND body IS NOT NULL`), added `COALESCE(notes.content, notes.body)` in `GET /api/leads/:id`, and updated `seed.js` to write both `body` and `content`.
+   - **Test:** `"migration backfills pre-existing note bodies into content without overwriting existing content"` in [test/leads.test.js](file:///c:/Users/Shubham%20Gupta/GitHub/lead-desk/test/leads.test.js).
+
+6. **Issue 6 — Duplicate leads and thank-you messages** ([server/migrations/006_leads_unique_submission_id.sql](file:///c:/Users/Shubham%20Gupta/GitHub/lead-desk/server/migrations/006_leads_unique_submission_id.sql), [server/app.js](file:///c:/Users/Shubham%20Gupta/GitHub/lead-desk/server/app.js), [web/src/EnquiryForm.jsx](file:///c:/Users/Shubham%20Gupta/GitHub/lead-desk/web/src/EnquiryForm.jsx))
+   - **Root cause:** `EnquiryForm.jsx` did not disable the Send button while submitting, `leads.submission_id` lacked a unique index, and `POST /api/leads` called `mailer.send` before inserting into SQLite.
+   - **Fix:** Added partial unique index `idx_leads_submission_id` (`WHERE submission_id IS NOT NULL`), switched `POST /api/leads` to insert first with `ON CONFLICT(submission_id) WHERE submission_id IS NOT NULL DO NOTHING` and only send mail when `result.changes > 0` (returning `200` on duplicates), and disabled the submit button while in flight in `EnquiryForm.jsx`.
+   - **Test:** `"concurrent and repeated submissions with the same submission_id create one lead and one email"` in [test/leads.test.js](file:///c:/Users/Shubham%20Gupta/GitHub/lead-desk/test/leads.test.js).
+
+---
+
+### Verification & Deliverables
+
+- **Test suite (`npm test`):** Updated `"test"` in [package.json](file:///c:/Users/Shubham%20Gupta/GitHub/lead-desk/package.json#L13) to `node --test "test/*.test.js"` for Windows Node v22.24.0 compatibility; **10/10 tests pass** (`0` failures).
+- **Database migrations (`npm run migrate`):** Applied `004`, `005`, and `006` on `data/lead-desk.db`; all `399` seeded notes were preserved and backfilled (`non_null_content: 399`).
+- **Server smoke check:** Started `server/index.js` on port `4099` against `data/lead-desk.db` and verified `GET /api/health` (`{"ok":true}`), `GET /api/stats` (`{"leadsToday":15}`), and scoped `GET /api/leads` for sales manager (`266` sales leads out of `400`).
+- **Note on `vite build`:** `npm run build` hit a pre-existing native binary error in `node_modules` (`@rollup/rollup-win32-x64-msvc` `ERR_DLOPEN_FAILED`); `vite.config.js` and dependencies were not altered.
+- **Deliverables:** [INCIDENTS.md](file:///c:/Users/Shubham%20Gupta/GitHub/lead-desk/INCIDENTS.md) and unedited [TRANSCRIPT.md](file:///c:/Users/Shubham%20Gupta/GitHub/lead-desk/TRANSCRIPT.md) created and committed.
+- **Git history & repo:** 8 new commits on `main` (`3d72ddc` through `e790e47`), clean working tree. Remote repository: https://github.com/Shubhamgupta0309/lead-desk (run `git push origin main` when ready to publish your commits).
+
+---
+
+## User (2026-12-21T18:38:32Z)
+
+what all things are pending
+
+---
+
+## Assistant (2026-12-21T18:38:45Z)
+
+All code fixes, regression tests, migrations, [INCIDENTS.md](file:///c:/Users/Shubham%20Gupta/GitHub/lead-desk/INCIDENTS.md), and [TRANSCRIPT.md](file:///c:/Users/Shubham%20Gupta/GitHub/lead-desk/TRANSCRIPT.md) are complete and committed locally (`main` is **8 commits ahead** of `origin/main`).
+
+Here is what is still pending before you submit:
+
+1. **Optional local UI / Vite check:**
+   - Earlier `npm run build` failed in `node_modules` with `@rollup/rollup-win32-x64-msvc` (`ERR_DLOPEN_FAILED`). If you want to run `npm run web` or `npm run build` locally, reinstall `node_modules` cleanly under Node `v22.24.0` (`rmdir /s /q node_modules && npm install`) and test `npm run server` + `npm run web` in the browser to verify the UI visually.
+2. **Refresh `TRANSCRIPT.md` (optional):**
+   - If you make any further edits or want these final follow-up messages included before pushing, re-export `TRANSCRIPT.md` and commit it.
+3. **Push your commits to GitHub:**
+   - `git push origin main`
+   - Verify on GitHub that https://github.com/Shubhamgupta0309/lead-desk is **public** (required by the PDF) and shows all commits, `INCIDENTS.md`, and `TRANSCRIPT.md`.
+4. **Submit via email (per the PDF):**
+   - **To:** `hr@marketingmojito.com`
+   - **Subject:** `Assignment submission for Software Developer Internship at Marketing Mojito`
+   - **Body / Attachment:** Your public GitHub repository link (`https://github.com/Shubhamgupta0309/lead-desk`) and your resume.
+
+Let me know if you want me to help fix the local Rollup binary for `npm run build` / `npm run web`, update `TRANSCRIPT.md`, or push to `origin/main`.
+
+---
+
+## User (2026-12-21T18:41:01Z)
+
+how to run and seee
+
+---
+
+## Assistant (2026-12-21T18:41:27Z)
+
+Checking whether Vite/Rollup starts cleanly with the current `node_modules`.
+
+---
+
+## Assistant (2026-12-21T18:41:48Z)
+
+To run Lead Desk locally and test everything in your browser:
+
+### 1. Start the Backend and Frontend (2 terminals)
+
+Make sure both terminals are in `c:\Users\Shubham Gupta\GitHub\lead-desk` and using Node `v22.24.0` (`node -v`).
+
+- **Terminal 1 (API server on `http://localhost:4000`):**
+  ```powershell
+  npm run server
+  ```
+- **Terminal 2 (React/Vite web app on `http://localhost:5173`):**
+  ```powershell
+  npm run web
+  ```
+
+> **Note if `npm run web` fails with `rollup.win32-x64-msvc.node is not a valid Win32 application`:**
+> I observed this native-module load error when testing `rollup` in the current `node_modules`. To fix it locally without changing project dependencies:
+> 1. Try a clean reinstall:
+>    ```powershell
+>    rmdir /s /q node_modules
+>    npm ci
+>    ```
+> 2. If it still happens, install/repair the **Microsoft Visual C++ 2015–2022 Redistributable (x64)** (`vc_redist.x64.exe` from Microsoft), which `rollup-win32-x64-msvc.node` depends on.
+
+---
+
+### 2. Open and Verify in the Browser
+
+Open **`http://localhost:5173`** and test each fix:
+
+1. **Dashboard (`Dashboard` tab):**
+   - Check **Leads today** — restart `npm run server` (Terminal 1) and refresh the browser; the counter stays intact because it now reads from SQLite instead of process memory.
+   - Click **Send yesterday's summary now** — generates yesterday's IST digest into `outbox`.
+2. **Slow leads listing (`Leads` tab):**
+   - Switch **Signed in as** to **Asha Rao (admin, sales)** — all 400 seeded leads load immediately (1 SQL query instead of ~668).
+3. **Team visibility (`Leads` tab):**
+   - Switch **Signed in as** to **Ravi Menon (manager, sales)** — only `sales` leads appear (266 out of 400; no `accounts` leads).
+   - Switch to **Meera Shah (manager, accounts)** — only `accounts` leads appear (134).
+   - Switch to **Kabir Singh (member, sales)** — only `sales` leads assigned to Kabir or unassigned appear.
+4. **Migrated notes (`Leads` tab → click any lead with notes > 0):**
+   - Existing notes (e.g., `"Follow-up 1: called, waiting on a reply."`) now render properly instead of appearing empty.
+   - Add a new note and confirm it saves and displays.
+5. **Duplicate form submissions (`Enquiry form` tab):**
+   - Fill out the form and click **Send** — the button disables while sending, and even concurrent/repeated submissions with the same `submission_id` only create 1 lead in **Leads** and 1 thank-you email in `outbox`.
+6. **Inspect `outbox` emails in terminal (optional):**
+   ```powershell
+   node -e "import('node:sqlite').then(({DatabaseSync})=>console.table(new DatabaseSync('data/lead-desk.db').prepare('select * from outbox order by id desc limit 10').all()))"
+   ```
+
+### 3. Run the Test Suite
+```powershell
+npm test
+```
+All 10 tests should pass (`4` baseline + `6` regression tests).
+
+---
+
+## User (2026-12-21T18:44:43Z)
+
+lead-desk@1.4.0 web
+> vite
+
+node:internal/modules/cjs/loader:1939
+  return process.dlopen(module, path.toNamespacedPath(filename));
+                 ^
+
+Error: \\?\C:\Users\Shubham Gupta\GitHub\lead-desk\node_modules\@rollup\rollup-win32-x64-msvc\rollup.win32-x64-msvc.node is not a valid Win32 application.
+\\?\C:\Users\Shubham Gupta\GitHub\lead-desk\node_modules\@rollup\rollup-win32-x64-msvc\rollup.win32-x64-msvc.node
+    at Object..node (node:internal/modules/cjs/loader:1939:18)
+    at Module.load (node:internal/modules/cjs/loader:1505:32)
+    at Function._load (node:internal/modules/cjs/loader:1309:12)
+    at wrapModuleLoad (node:internal/modules/cjs/loader:254:19)
+    at Module.require (node:internal/modules/cjs/loader:1527:12)
+    at require (node:internal/modules/helpers:147:16)
+    at requireWithFriendlyError (C:\Users\Shubham Gupta\GitHub\lead-desk\node_modules\rollup\dist\native.js:102:10)
+    at Object.<anonymous> (C:\Users\Shubham Gupta\GitHub\lead-desk\node_modules\rollup\dist\native.js:133:22)
+    at Module._compile (node:internal/modules/cjs/loader:1781:14)
+    at Object..js (node:internal/modules/cjs/loader:1913:10) {
+  code: 'ERR_DLOPEN_FAILED'
+}
+
+Node.js v22.24.0
+PS C:\Users\Shubham Gupta\GitHub\lead-desk> 
+
+---
+
+## Assistant (2026-12-21T18:46:07Z)
+
+Checking the Rollup native binary header and Node architecture; waiting for the command to finish.
+
+---
+
+## Assistant (2026-12-21T18:53:37Z)
+
+Testing `npm run build` with `C:\WINDOWS\system32` ahead of older 32-bit PATH entries; waiting for it to finish.
+
+---
+
+## User (2026-12-21T18:54:25Z)
+
+run in the system it is running http://localhost:5173/ you cehack properly make sure all the error are solve 
+
+and we are ready to go or not 
+
+---
+
+## Assistant (2026-12-21T18:54:42Z)
+
+Launched browser verification against `http://localhost:5173/` to check the Dashboard, Leads list, team scoping, note rendering, and Enquiry form. Waiting for the browser check to finish.
+
+---
+
+## Assistant (2026-12-21T18:57:00Z)
+
+**Yes — you are ready to go!**
+
+I checked the live application at `http://localhost:5173/` in the browser, and everything ran with **zero console errors** and **zero failed HTTP requests** (all 36 requests succeeded):
+
+### Live Browser Verification Summary
+- **Dashboard:**
+  - `Leads today` displayed `0` initially, then incremented to `1` after submitting a new enquiry.
+  - Clicking **Send yesterday's summary now** succeeded (`POST /api/internal/digest` `200 OK`) and displayed `"Summary for 2026-12-21: 15 leads."`.
+- **Leads & Team Visibility:**
+  - **Asha Rao (`admin, sales`)** saw all `400` leads with Owner names and Notes counts.
+  - **Ravi Menon (`manager, sales`)** saw only `266` `sales` leads (no `accounts` leads).
+  - **Meera Shah (`manager, accounts`)** saw only `134` `accounts` leads (no `sales` leads).
+- **Migrated Notes:**
+  - Opened **Diya Pillai** (`GET /api/leads/2` `200 OK`) and confirmed the existing note (`"Follow-up 1: called, waiting on a reply."`) rendered cleanly instead of appearing blank.
+  - Added a new note (`POST /api/leads/2/notes` `201 Created`), which appeared immediately and updated the lead's note count to `2`.
+- **Enquiry Form:**
+  - Submitted a new enquiry (`POST /api/leads` `201 Created`), saw `"Thanks! We will be in touch."`, and confirmed the lead appeared at the top of **Leads** (`Leads (401)`).
+- **Tests & Git:**
+  - All `10/10` tests pass via `npm test`.
+  - Working tree is clean (`main` is 8 commits ahead of `origin/main`, with [INCIDENTS.md](file:///c:/Users/Shubham%20Gupta/GitHub/lead-desk/INCIDENTS.md) and [TRANSCRIPT.md](file:///c:/Users/Shubham%20Gupta/GitHub/lead-desk/TRANSCRIPT.md) committed).
+
+---
+
+### Final Two Steps to Submit
+1. **Push your commits to GitHub** (and verify the repo is **public**):
+   ```powershell
+   git push origin main
+   ```
+   *(If you want `TRANSCRIPT.md` to also include these final verification messages before pushing, let me know and I can refresh and commit it first.)*
+2. **Send your submission email:**
+   - **To:** `hr@marketingmojito.com`
+   - **Subject:** `Assignment submission for Software Developer Internship at Marketing Mojito`
+   - **Include:** Your public GitHub link (`https://github.com/Shubhamgupta0309/lead-desk`) and your resume.
+
+---
+
+## User (2026-12-21T18:59:47Z)
+
+we should make ui better for little extra effort 
+
+---
+
+## User (2026-12-21T18:59:59Z)
+
+we should make ui better for little extra effort 
+
+just yes or no
+
+---
+
+## Assistant (2026-12-21T18:59:59Z)
+
+**No.** The assignment specifically instructs *"Fix the app as it is"* and *"Do NOT unnecessarily change existing features or UI"*, and reviewers check that your diff is small, focused on the six root causes, and easy to read.
+
+---
+
+## User (2026-12-21T19:00:30Z)
+
+so for sure are u 100% sure i will get sleceted 
+
+---
+
+## Assistant (2026-12-21T19:00:31Z)
+
+No one can guarantee 100% selection because hiring also depends on your resume, other applicants, and how you perform in the technical interview.
+
+What I *can* say confidently is that your technical submission checks every box in the assignment PDF cleanly:
+- **All 6 actual root causes** are fixed with small, minimal diffs (without rewriting the app or altering unrelated UI).
+- **6 regression tests** (each verified failing before its fix) plus all 4 baseline tests pass (`10/10` with `npm test`).
+- **[INCIDENTS.md](file:///c:/Users/Shubham%20Gupta/GitHub/lead-desk/INCIDENTS.md)** and unedited **[TRANSCRIPT.md](file:///c:/Users/Shubham%20Gupta/GitHub/lead-desk/TRANSCRIPT.md)** are included, with a clean commit-by-commit history.
+
+To give yourself the strongest possible chance in the interview:
+1. Read through [INCIDENTS.md](file:///c:/Users/Shubham%20Gupta/GitHub/lead-desk/INCIDENTS.md) and `git log -p -n 8` so you can explain **every** root cause, why the original code broke in production (UTC Lambda, cold starts, 10 ms DB round-trips, `leadScope`, inverted `003` backfill, `mailer.send` before `INSERT`), and how each test proves the fix.
+2. Refresh `TRANSCRIPT.md` if you'd like these last messages included, `git push origin main`, make sure the GitHub repo is **public**, and send the email to `hr@marketingmojito.com`.
+
+---
+
+## User (2026-12-21T19:00:56Z)
+
+then push
