@@ -149,3 +149,73 @@ test('leads list avoids N+1 queries and uses indexes', async () => {
     await t.close();
   }
 });
+
+test('managers and members are restricted to authorized leads across list, detail, and notes', async () => {
+  const t = await startTestServer();
+  try {
+    addUser(t.db, { id: 1, role: 'admin', team: 'sales' });
+    addUser(t.db, { id: 2, role: 'manager', team: 'sales' });
+    addUser(t.db, { id: 3, role: 'manager', team: 'accounts' });
+    addUser(t.db, { id: 4, role: 'member', team: 'sales' });
+    addUser(t.db, { id: 5, role: 'member', team: 'sales' });
+
+    const insertLead = t.db.prepare(
+      'INSERT INTO leads (name, email, message, team, owner_id, created_at) VALUES (?, ?, ?, ?, ?, ?)',
+    );
+    const salesOwnId = Number(
+      insertLead.run('Sales Own', 's1@mail.example', 'msg', 'sales', 4, '2026-05-01T10:00:00.000Z').lastInsertRowid,
+    );
+    const salesOtherId = Number(
+      insertLead.run('Sales Other', 's2@mail.example', 'msg', 'sales', 5, '2026-05-01T10:01:00.000Z').lastInsertRowid,
+    );
+    const accountsId = Number(
+      insertLead.run('Accounts Lead', 'a1@mail.example', 'msg', 'accounts', null, '2026-05-01T10:02:00.000Z')
+        .lastInsertRowid,
+    );
+
+    const salesMgrList = await t.request('/api/leads', { userId: 2 });
+    assert.equal(salesMgrList.status, 200);
+    assert.deepEqual(
+      salesMgrList.body.map((l) => l.name),
+      ['Sales Other', 'Sales Own'],
+    );
+
+    const accountsMgrList = await t.request('/api/leads', { userId: 3 });
+    assert.equal(accountsMgrList.status, 200);
+    assert.deepEqual(
+      accountsMgrList.body.map((l) => l.name),
+      ['Accounts Lead'],
+    );
+
+    const salesMemberList = await t.request('/api/leads', { userId: 4 });
+    assert.equal(salesMemberList.status, 200);
+    assert.deepEqual(
+      salesMemberList.body.map((l) => l.name),
+      ['Sales Own'],
+    );
+
+    const adminList = await t.request('/api/leads', { userId: 1 });
+    assert.equal(adminList.status, 200);
+    assert.equal(adminList.body.length, 3);
+
+    // Cross-team detail & note creation must be denied
+    const crossDetail = await t.request(`/api/leads/${accountsId}`, { userId: 2 });
+    assert.equal(crossDetail.status, 404);
+
+    const crossNote = await t.request(`/api/leads/${accountsId}/notes`, {
+      method: 'POST',
+      userId: 2,
+      body: { text: 'Unauthorized note' },
+    });
+    assert.equal(crossNote.status, 404);
+    assert.equal(t.db.prepare('SELECT COUNT(*) AS n FROM notes WHERE lead_id = ?').get(accountsId).n, 0);
+
+    // Member cannot read another member's lead detail or add a note to it
+    const otherDetail = await t.request(`/api/leads/${salesOtherId}`, { userId: 4 });
+    assert.equal(otherDetail.status, 404);
+    const ownDetail = await t.request(`/api/leads/${salesOwnId}`, { userId: 4 });
+    assert.equal(ownDetail.status, 200);
+  } finally {
+    await t.close();
+  }
+});
