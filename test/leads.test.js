@@ -1,5 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
+import { openDb, migrate } from '../server/db.js';
 import { createApp } from '../server/app.js';
 import { startTestServer, addUser } from './helpers.js';
 
@@ -217,5 +219,63 @@ test('managers and members are restricted to authorized leads across list, detai
     assert.equal(ownDetail.status, 200);
   } finally {
     await t.close();
+  }
+});
+
+test('migration backfills pre-existing note bodies into content without overwriting existing content', async () => {
+  const db = openDb(':memory:');
+  let server;
+  try {
+    // Simulate a production DB where 001..003 already ran:
+    db.exec('CREATE TABLE schema_migrations (name TEXT PRIMARY KEY, applied_at TEXT NOT NULL)');
+    for (const file of ['001_init.sql', '002_notes.sql']) {
+      db.exec(readFileSync(new URL(`../server/migrations/${file}`, import.meta.url), 'utf8'));
+      db.prepare('INSERT INTO schema_migrations (name, applied_at) VALUES (?, ?)').run(file, '2026-01-01T00:00:00.000Z');
+    }
+
+    addUser(db, { id: 1, role: 'admin', team: 'sales' });
+    const leadId = Number(
+      db.prepare('INSERT INTO leads (name, email, message, team) VALUES (?, ?, ?, ?)').run('Lead', 'l@mail.example', 'Hi', 'sales')
+        .lastInsertRowid,
+    );
+    const legacyNoteId = Number(
+      db.prepare('INSERT INTO notes (lead_id, author_id, body) VALUES (?, ?, ?)').run(leadId, 1, 'Legacy note body')
+        .lastInsertRowid,
+    );
+
+    // Apply 003 (which already ran in production with the inverted WHERE clause)
+    db.exec(readFileSync(new URL('../server/migrations/003_notes_content.sql', import.meta.url), 'utf8'));
+    db.prepare('INSERT INTO schema_migrations (name, applied_at) VALUES (?, ?)').run(
+      '003_notes_content.sql',
+      '2026-01-02T00:00:00.000Z',
+    );
+    const postNoteId = Number(
+      db
+        .prepare('INSERT INTO notes (lead_id, author_id, body, content) VALUES (?, ?, ?, ?)')
+        .run(leadId, 1, 'Old body', 'Edited content')
+        .lastInsertRowid,
+    );
+
+    // Run remaining migrations (004+)
+    migrate(db);
+
+    assert.equal(db.prepare('SELECT content FROM notes WHERE id = ?').get(legacyNoteId).content, 'Legacy note body');
+    assert.equal(db.prepare('SELECT content FROM notes WHERE id = ?').get(postNoteId).content, 'Edited content');
+
+    const app = createApp({ db });
+    server = await new Promise((resolve) => {
+      const s = app.listen(0, () => resolve(s));
+    });
+    const res = await fetch(`http://127.0.0.1:${server.address().port}/api/leads/${leadId}`, {
+      headers: { 'x-user-id': '1' },
+    }).then((r) => r.json());
+
+    assert.deepEqual(
+      res.notes.map((n) => n.text),
+      ['Legacy note body', 'Edited content'],
+    );
+  } finally {
+    if (server) await new Promise((r) => server.close(r));
+    db.close();
   }
 });
