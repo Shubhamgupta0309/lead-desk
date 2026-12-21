@@ -1,5 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
+import { createApp } from '../server/app.js';
 import { startTestServer, addUser } from './helpers.js';
 
 test('health check responds', async () => {
@@ -61,6 +62,40 @@ test('daily summary includes late-night IST leads regardless of server TZ', asyn
       ['Post Midnight', 'Midday', 'Late Evening'],
     );
   } finally {
+    if (prevTZ === undefined) delete process.env.TZ;
+    else process.env.TZ = prevTZ;
+    await t.close();
+  }
+});
+
+test('leads today counter persists across app restarts and resets at IST midnight', async () => {
+  const prevTZ = process.env.TZ;
+  process.env.TZ = 'UTC';
+  let now = new Date('2026-05-01T18:00:00.000Z'); // 23:30 IST on 2026-05-01
+  const t = await startTestServer({ clock: () => now });
+  let server2;
+  try {
+    const createRes = await t.request('/api/leads', {
+      method: 'POST',
+      body: { name: 'Night Lead', email: 'night2@mail.example', message: 'Hi' },
+    });
+    assert.equal(createRes.status, 201);
+
+    // Simulate a cold start / second Lambda instance sharing the same SQLite database.
+    const app2 = createApp({ db: t.db, clock: () => now });
+    server2 = await new Promise((resolve) => {
+      const s = app2.listen(0, () => resolve(s));
+    });
+    const base2 = `http://127.0.0.1:${server2.address().port}`;
+    const statsOnInstance2 = await fetch(`${base2}/api/stats`).then((r) => r.json());
+    assert.equal(statsOnInstance2.leadsToday, 1);
+
+    // Advance past IST midnight (00:15 IST on 2026-05-02 = 2026-05-01T18:45:00Z).
+    now = new Date('2026-05-01T18:45:00.000Z');
+    const statsAfterMidnight = await fetch(`${base2}/api/stats`).then((r) => r.json());
+    assert.equal(statsAfterMidnight.leadsToday, 0);
+  } finally {
+    if (server2) await new Promise((r) => server2.close(r));
     if (prevTZ === undefined) delete process.env.TZ;
     else process.env.TZ = prevTZ;
     await t.close();
