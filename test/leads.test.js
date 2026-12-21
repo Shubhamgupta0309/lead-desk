@@ -279,3 +279,48 @@ test('migration backfills pre-existing note bodies into content without overwrit
     db.close();
   }
 });
+
+test('concurrent and repeated submissions with the same submission_id create one lead and one email', async () => {
+  const t = await startTestServer();
+  try {
+    const payload = {
+      name: 'Repeat User',
+      email: 'repeat@mail.example',
+      message: 'Please call me',
+      team: 'sales',
+      submission_id: 'sub-uuid-1234',
+    };
+
+    // Simulate slow-connection double tap (concurrent requests) + a sequential retry
+    const [r1, r2] = await Promise.all([
+      t.request('/api/leads', { method: 'POST', body: payload }),
+      t.request('/api/leads', { method: 'POST', body: payload }),
+    ]);
+    const r3 = await t.request('/api/leads', { method: 'POST', body: payload });
+
+    assert.ok([200, 201].includes(r1.status));
+    assert.ok([200, 201].includes(r2.status));
+    assert.equal(r3.status, 200);
+    assert.equal(r2.body.id, r1.body.id);
+    assert.equal(r3.body.id, r1.body.id);
+
+    assert.equal(t.db.prepare('SELECT COUNT(*) AS n FROM leads').get().n, 1);
+    assert.equal(t.db.prepare('SELECT COUNT(*) AS n FROM outbox').get().n, 1);
+
+    // Submissions without submission_id continue to be accepted independently
+    const a = await t.request('/api/leads', {
+      method: 'POST',
+      body: { name: 'One', email: 'one@mail.example', message: 'Hi 1' },
+    });
+    const b = await t.request('/api/leads', {
+      method: 'POST',
+      body: { name: 'Two', email: 'two@mail.example', message: 'Hi 2' },
+    });
+    assert.equal(a.status, 201);
+    assert.equal(b.status, 201);
+    assert.equal(t.db.prepare('SELECT COUNT(*) AS n FROM leads').get().n, 3);
+    assert.equal(t.db.prepare('SELECT COUNT(*) AS n FROM outbox').get().n, 3);
+  } finally {
+    await t.close();
+  }
+});
